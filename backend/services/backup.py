@@ -37,6 +37,67 @@ from utils.paths import get_accessible_paths, is_path_authorized
 
 logger = get_logger("backup")
 
+# ---- 归档限速（补档流量控制） ----
+# Gmail IMAP 下载配额约 2500MB/天，超限会被限流 1~24 小时，连实时同步一起停。
+# 大文件夹补档（动辄十几万封）时：
+#   1) 每封 FETCH 前检查当日（UTC+8 日界）字节预算，用完则睡到次日再续；
+#   2) 预算计数持久化到 $FLYMAIL_DATA_DIR/quota/，重启不丢；
+#   3) FETCH 异常/空响应时重连重试同一封，不再让一次断线终止整个文件夹。
+# 预算可用 FLYMAIL_ARCHIVE_DAILY_BUDGET_MB 覆盖（0=关闭限速）。
+_ARCHIVE_QUOTA_DIR = Path(
+    os.environ.get("FLYMAIL_DATA_DIR", os.path.join(os.path.dirname(__file__), "..", "data"))
+) / "quota"
+try:
+    _ARCHIVE_DAILY_BUDGET = int(os.environ.get("FLYMAIL_ARCHIVE_DAILY_BUDGET_MB", "2300")) * 1024 * 1024
+except ValueError:
+    _ARCHIVE_DAILY_BUDGET = 2300 * 1024 * 1024
+
+
+def _quota_day_str() -> str:
+    """当前配额日（UTC+8 日界，Gmail 窗口并不精确等于它，预算控制够用）。"""
+    return time.strftime("%Y%m%d", time.gmtime(time.time() + 8 * 3600))
+
+
+def _quota_file(day: str, account_id: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", account_id)[:64]
+    return _ARCHIVE_QUOTA_DIR / f"arch_{day}_{safe}.bytes"
+
+
+def _quota_read(path: Path) -> int:
+    try:
+        return int(path.read_text().strip() or "0")
+    except (FileNotFoundError, ValueError):
+        return 0
+
+
+def _quota_add(account_id: str, nbytes: int) -> None:
+    if _ARCHIVE_DAILY_BUDGET <= 0:
+        return
+    try:
+        _ARCHIVE_QUOTA_DIR.mkdir(parents=True, exist_ok=True)
+        p = _quota_file(_quota_day_str(), account_id)
+        p.write_text(str(_quota_read(p) + nbytes))
+    except OSError as e:
+        logger.warning("归档配额计数写入失败: %s", e)
+
+
+async def _quota_gate(account_id: str) -> None:
+    """当日字节预算已用完时等待到次日，否则立即返回。"""
+    if _ARCHIVE_DAILY_BUDGET <= 0:
+        return
+    while True:
+        spent = _quota_read(_quota_file(_quota_day_str(), account_id))
+        if spent < _ARCHIVE_DAILY_BUDGET:
+            return
+        now = time.time()
+        next_day = (int((now + 8 * 3600) // 86400) + 1) * 86400 - 8 * 3600 + 10
+        sleep_s = max(60.0, next_day - now)
+        logger.info(
+            "归档当日配额已用完（%.2f/%.2f GB），暂停抓取约 %.1f 小时",
+            spent / 1e9, _ARCHIVE_DAILY_BUDGET / 1e9, sleep_s / 3600,
+        )
+        await asyncio.sleep(min(sleep_s, 3600))
+
 
 class ArchiveControl:
     """归档任务的暂停/恢复与进度状态（进程内，单实例）。
@@ -760,15 +821,38 @@ async def archive_folder(account: Account, folder: str, max_count: int = 0) -> i
 
         logger.info("开始归档文件夹: %s/%s, 待归档 %d 封", account.email, folder, len(to_archive))
 
-        # 4. 逐封归档（顺序执行，避免 IMAP 并发压力）；每封之间响应暂停
+        # 4. 逐封归档（顺序执行，避免 IMAP 并发压力）；每封之间响应暂停与配额门
         archived_count = 0
         archive_control.begin_folder(account.email, folder, len(to_archive))
         for uid in to_archive:
             await archive_control.wait_if_paused()
-            raw_email = await receiver.fetch_raw_email(folder, uid)
+            await _quota_gate(account.id)
+            raw_email = None
+            for attempt in range(4):
+                try:
+                    raw_email = await receiver.fetch_raw_email(folder, uid)
+                    if raw_email:
+                        break
+                    logger.warning("归档 FETCH 空响应 %s/%s uid=%d 第%d次", account.email, folder, uid, attempt + 1)
+                except Exception as e:
+                    logger.warning("归档 FETCH 异常 %s/%s uid=%d 第%d次: %s", account.email, folder, uid, attempt + 1, e)
+                raw_email = None
+                await asyncio.sleep(min(5 * (2 ** attempt), 60))
+                try:
+                    await receiver.disconnect()
+                except Exception:
+                    pass
+                try:
+                    credentials = await ensure_token(account)
+                    await receiver.connect(credentials)
+                except Exception as e:
+                    # 登录被拒可能是 Gmail 配额封锁期，多等再试
+                    logger.warning("归档重连失败，5 分钟后重试: %s", e)
+                    await asyncio.sleep(300)
             if not raw_email:
                 archive_control.tick(False)
                 continue
+            _quota_add(account.id, len(raw_email))
             # 调用公共函数完成解析+规范化+写入+入库
             ok = await _archive_one_email(account, folder, uid, raw_email, backup_root)
             if ok:
